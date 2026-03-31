@@ -1,0 +1,5 @@
+python -m db.create_table -> table creation
+
+python load_csv_to_db.py -> upload csv file
+
+uvicorn app:app --reload

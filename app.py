@@ -1,74 +1,163 @@
-from fastapi import FastAPI, HTTPException, Query
-from services.data_service import DataService
-from models.student_model import Student
+from fastapi import FastAPI, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
 
-app = FastAPI()
+from db.database import SessionLocal
+from db.student_model import Student_db
+from actions.queries import get_all_students, get_student_by_id, filter_students
+from schemas.student_schema import Student
 
-data_service = DataService(r"services\students_complete.csv")
-
-# ✅ GET all data
-@app.get("/data")
-def get_data():
-    df = data_service.get_all()
-
-    if df is None or df.empty:
-        raise HTTPException(status_code=404, detail="No data found")
-
-    return df.to_dict(orient="records")
+app = FastAPI(
+    title="Student API",
+    description="API to manage student data from MySQL database",
+    version="1.0.0"
+)
 
 
-# ✅ GET by ID
-@app.get("/data/{student_id}", response_model=Student)
-def get_student(student_id: str):
-    result = data_service.get_by_student_id(student_id)
-
-    if result.empty:
-        raise HTTPException(status_code=404, detail="Record not found")
-
-    return Student(**result.to_dict(orient="records")[0])
-
-
-# ✅ FILTER (exact match)
-@app.get("/filter/")
-def filter_data(column: str, value: str):
+## Dependency
+def get_db():
+    db = SessionLocal()
     try:
-        result = data_service.filter_data(column, value)
+        yield db
+    finally:
+        db.close()
 
-        if result.empty:
-            return {"message": "No matching records"}
 
-        return result.to_dict(orient="records")
+##  Get All
+@app.get(
+    "/students",
+    response_model=list[Student],
+    summary="Get all students",
+    description="Fetch all student records from the database."
+)
+def get_students(db: Session = Depends(get_db)):
+    data = get_all_students(db)
+    return [Student.model_validate(obj) for obj in data]
+
+
+##  Get by ID
+@app.get(
+    "/students/{student_id}",
+    response_model=Student,
+    summary="Get student by ID",
+    description="Fetch a single student using student_id."
+)
+def get_student(student_id: str, db: Session = Depends(get_db)):
+    student = get_student_by_id(db, student_id)
+
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    return Student.model_validate(student)
+
+
+## Create Student
+
+@app.post(
+    "/students",
+    response_model=Student,
+    summary="Create new student",
+    description="Add a new student record to the database."
+)
+def create_student(student: Student, db: Session = Depends(get_db)):
+    # Check if already exists
+    existing = db.query(Student_db).filter(Student_db.student_id == student.student_id).first()
+
+    if existing:
+        raise HTTPException(status_code=400, detail="Student already exists")
+
+    new_student = Student_db(**student.model_dump())
+
+    db.add(new_student)
+    db.commit()
+    db.refresh(new_student)
+
+    return Student.model_validate(new_student)
+
+
+## Update student by ID
+
+@app.put(
+    "/students/{student_id}",
+    response_model=Student,
+    summary="Update student",
+    description="Update an existing student record."
+)
+def update_student(student_id: str, updated_data: Student, db: Session = Depends(get_db)):
+    student = db.query(Student_db).filter(Student_db.student_id == student_id).first()
+
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    # Update fields
+    for key, value in updated_data.model_dump().items():
+        setattr(student, key, value)
+
+    db.commit()
+    db.refresh(student)
+
+    return Student.model_validate(student)
+
+
+##  Delete
+@app.delete(
+    "/students/{student_id}",
+    summary="Delete student",
+    description="Delete a student record from the database."
+)
+def delete_student(student_id: str, db: Session = Depends(get_db)):
+    student = db.query(Student_db).filter(Student_db.student_id == student_id).first()
+
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    db.delete(student)
+    db.commit()
+
+    return {"message": "Student deleted successfully"}
+
+
+##  Filter
+
+@app.get(
+    "/filter/",
+    response_model=list[Student],
+    summary="Filter students",
+    description="Filter students by column name and value."
+)
+def filter_data(column: str, value: str, db: Session = Depends(get_db)):
+    try:
+        result = filter_students(db, column, value)
+
+        if not result:
+            return []
+
+        return [Student.model_validate(obj) for obj in result]
 
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-# ✅ SEARCH (contains keyword)
-@app.get("/search/")
-def search_data(column: str, keyword: str):
-    try:
-        result = data_service.search_data(column, keyword)
+## Pagination
 
-        if result.empty:
-            return {"message": "No matching records"}
+@app.get(
+    "/students_paginated/",
+    response_model=dict,
+    summary="Get paginated students",
+    description="Fetch students with pagination using page and limit."
+)
+def get_paginated(
+    page: int = Query(1, ge=1, description="Page number"),
+    limit: int = Query(10, ge=1, description="Number of records per page"),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Student_db)
 
-        return result.to_dict(orient="records")
-
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-# ✅ PAGINATION
-@app.get("/data_paginated/")
-def get_paginated(page: int = Query(1, ge=1), limit: int = Query(10, ge=1)):
-    df = data_service.get_all()
-
-    start = (page - 1) * limit
-    end = start + limit
+    total = query.count()
+    data = query.offset((page - 1) * limit).limit(limit).all()
 
     return {
         "page": page,
         "limit": limit,
-        "total": len(df),
-        "data": df.iloc[start:end].to_dict(orient="records")
+        "total": total,
+        "data": [Student.model_validate(obj) for obj in data]
     }
